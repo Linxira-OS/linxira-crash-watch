@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
 from linxira_crash_watch import notify as notify_mod
-from linxira_crash_watch.config import Config, LaneConfig
+from linxira_crash_watch import watcher as watcher_mod
+from linxira_crash_watch.config import ArchiveConfig, Config, LaneConfig, LogsConfig
 from linxira_crash_watch.events import (
     STATE_IGNORED,
     STATE_PENDING,
@@ -17,9 +18,11 @@ from linxira_crash_watch.events import (
 )
 from linxira_crash_watch.watcher import (
     Watcher,
+    filter_pacman_lines,
     normalize_repo,
     parse_coredumpctl_json,
     parse_pacman_qi,
+    parse_pacman_timestamp,
     signal_name,
 )
 from linxira_crash_watch.workspace import Workspace
@@ -221,3 +224,208 @@ def test_notification_investigate_launches_cli(tmp_path, monkeypatch):
     monkeypatch.setattr(watcher, "_launch_investigate", lambda ev: launched.append(ev.id))
     watcher._apply_notification_action(event, notify_mod.ACTION_INVESTIGATE)
     assert launched == [event.id]
+
+
+def test_notification_batch_pins_current_and_launches_batch(tmp_path, monkeypatch):
+    watcher, event = _saved_event(tmp_path, monkeypatch)
+    launched = []
+    monkeypatch.setattr(watcher, "_launch_batch", lambda: launched.append("batch"))
+    watcher._apply_notification_action(event, notify_mod.ACTION_BATCH)
+    saved, _ = watcher.workspace.store.find(event.id)
+    assert saved.triage_state == STATE_PINNED
+    assert saved.triage_reason == "user-pin"
+    assert [item["id"] for item in watcher.workspace.backlog_items()] == [event.id]
+    assert launched == ["batch"]
+    index = (watcher.workspace.path / "INDEX.md").read_text(encoding="utf-8")
+    assert event.id in index
+
+
+def test_pacman_timestamp_and_filter():
+    line = "[2026-10-10T12:31:02+0000] [ALPM] upgraded foo"
+    parsed = parse_pacman_timestamp(line)
+    assert parsed == datetime(2026, 10, 10, 12, 31, 2, tzinfo=timezone.utc)
+    assert parse_pacman_timestamp("continuation line without timestamp") is None
+
+    # +0800 local time converts to UTC for window comparison.
+    offset_line = "[2026-10-10T20:31:02+0800] [ALPM] upgraded bar"
+    assert parse_pacman_timestamp(offset_line) == parsed
+
+    text = "\n".join(
+        [
+            "[2026-10-10T12:00:00+0000] [PACMAN] before window",
+            "[2026-10-10T12:31:02+0000] [ALPM] upgraded foo",
+            offset_line,
+            "[2026-10-10T13:00:00+0000] [PACMAN] after window",
+            "unstructured continuation",
+        ]
+    )
+    since = datetime(2026, 10, 10, 12, 30, tzinfo=timezone.utc)
+    until = datetime(2026, 10, 10, 12, 45, tzinfo=timezone.utc)
+    assert filter_pacman_lines(text, since, until) == [
+        "[2026-10-10T12:31:02+0000] [ALPM] upgraded foo",
+        offset_line,
+    ]
+
+
+def test_build_event_captures_logs_backtrace_and_notes(tmp_path, monkeypatch):
+    pacman_log = tmp_path / "pacman.log"
+    pacman_log.write_text(
+        "\n".join(
+            [
+                "[2026-10-10T12:00:00+0000] [PACMAN] before window",
+                "[2026-10-10T12:31:02+0000] [ALPM] upgraded foo",
+                "[2026-10-10T13:00:00+0000] [PACMAN] after window",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(watcher_mod, "PACMAN_LOG", pacman_log)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+
+    responses = {
+        "coredumpctl list": (LIST_JSON, 0),
+        "pacman -Qoq": ("foo\n", 0),
+        "pacman -Qi": ("Repository : extra\nGroups : None\n", 0),
+        "coredumpctl info": ("stack: foo_crash\n", 0),
+    }
+    inner = fake_runner(responses)
+    calls: list[list[str]] = []
+
+    def runner(argv, **kwargs):
+        calls.append(list(argv))
+        if argv[0] == "journalctl":
+            return Completed("2026-10-10T12:31:00+0000 host kernel: boom\n", 0)
+        return inner(argv, **kwargs)
+
+    config = Config(
+        workspace_path=tmp_path,
+        unattended=LaneConfig(),
+        logs=LogsConfig(before_seconds=15 * 60, after_seconds=2 * 60),
+    )
+    workspace = Workspace(tmp_path).ensure()
+    watcher = Watcher(config, workspace, runner=runner)
+    now = datetime(2026, 10, 10, 12, 31, 2, tzinfo=timezone.utc)
+    event = watcher.build_event(watcher.collect()[0], now=now)
+
+    assert [entry["source"] for entry in event.logs] == ["journal", "pacman"]
+    for entry in event.logs:
+        assert set(entry) == {"source", "path", "tags", "since", "until"}
+        assert entry["path"].startswith("batches/2026-10-10-foo/logs/")
+    journal_ref, pacman_ref = event.logs
+    assert journal_ref["tags"] == ["journal", "time-window", "severity:S2", "exe:foo"]
+    assert pacman_ref["tags"] == ["pacman", "changes", "time-window", "severity:S2"]
+    assert journal_ref["since"] == iso(now - timedelta(minutes=15))
+    assert journal_ref["until"] == iso(now + timedelta(minutes=2))
+
+    journal_argv = next(argv for argv in calls if argv[0] == "journalctl")
+    assert journal_argv[:4] == ["journalctl", "--no-pager", "-o", "short-iso"]
+    assert f"--since=@{int((now - timedelta(minutes=15)).timestamp())}" in journal_argv
+    assert f"--until=@{int((now + timedelta(minutes=2)).timestamp())}" in journal_argv
+    assert journal_argv[-2:] == ["-n", "2000"]
+
+    journal_file = workspace.path / journal_ref["path"]
+    pacman_file = workspace.path / pacman_ref["path"]
+    backtrace_file = workspace.batch_dir_for(event) / "backtrace.txt"
+    notes_file = workspace.batch_dir_for(event) / "notes.md"
+
+    journal_text = journal_file.read_text(encoding="utf-8")
+    assert f"event: {event.id}" in journal_text
+    assert "source: journal" in journal_text
+    assert "tags: journal, time-window, severity:S2, exe:foo" in journal_text
+    assert "boom" in journal_text
+
+    pacman_text = pacman_file.read_text(encoding="utf-8")
+    assert f"event: {event.id}" in pacman_text
+    assert "source: pacman" in pacman_text
+    assert "tags: pacman, changes, time-window, severity:S2" in pacman_text
+    assert "upgraded foo" in pacman_text
+    assert "before window" not in pacman_text
+    assert "after window" not in pacman_text
+
+    backtrace_text = backtrace_file.read_text(encoding="utf-8")
+    assert "stack: foo_crash" in backtrace_text
+    assert event.id in backtrace_text
+
+    notes_text = notes_file.read_text(encoding="utf-8")
+    assert notes_text.startswith("---\n")
+    assert "tags: []" in notes_text
+    assert "status: open" in notes_text
+
+    # Save/load roundtrip keeps logs[] refs.
+    saved_path = workspace.store.save(event)
+    loaded, found_path = workspace.store.find(event.id)
+    assert found_path == saved_path
+    assert loaded.logs == event.logs
+
+    # Evidence writes are idempotent per event and never overwrite existing notes.
+    notes_file.write_text("custom notes without frontmatter\n", encoding="utf-8")
+    before_backtrace = backtrace_file.read_text(encoding="utf-8")
+    before_journal = journal_file.read_text(encoding="utf-8")
+    watcher._capture_evidence(event, "stack: foo_crash\n", now)
+    assert backtrace_file.read_text(encoding="utf-8") == before_backtrace
+    assert journal_file.read_text(encoding="utf-8") == before_journal
+    assert notes_file.read_text(encoding="utf-8") == "custom notes without frontmatter\n"
+
+
+def test_capture_evidence_writes_headers_when_sources_unavailable(tmp_path, monkeypatch):
+    monkeypatch.setattr(watcher_mod, "PACMAN_LOG", tmp_path / "missing-pacman.log")
+    responses = {
+        "coredumpctl list": (LIST_JSON, 0),
+        "pacman -Qoq": ("foo\n", 0),
+        "pacman -Qi": ("Repository : extra\nGroups : None\n", 0),
+        "coredumpctl info": ("", 0),
+    }
+    watcher = build_watcher(tmp_path, monkeypatch, responses)
+    now = datetime(2026, 10, 10, 12, 31, 2, tzinfo=timezone.utc)
+    event = watcher.build_event(watcher.collect()[0], now=now)
+    assert len(event.logs) == 2
+    journal_text = (watcher.workspace.path / event.logs[0]["path"]).read_text(encoding="utf-8")
+    pacman_text = (watcher.workspace.path / event.logs[1]["path"]).read_text(encoding="utf-8")
+    backtrace_text = (watcher.workspace.batch_dir_for(event) / "backtrace.txt").read_text(
+        encoding="utf-8"
+    )
+    assert "journalctl unavailable or failed" in journal_text
+    assert "pacman log unavailable or unreadable" in pacman_text
+    assert "backtrace unavailable/empty" in backtrace_text
+    assert f"event: {event.id}" in journal_text
+    assert f"event: {event.id}" in pacman_text
+
+
+def test_run_once_archives_closed_old_batches(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    config = Config(
+        workspace_path=tmp_path,
+        unattended=LaneConfig(),
+        archive=ArchiveConfig(enabled=True, after_seconds=30 * 86400),
+    )
+    workspace = Workspace(tmp_path).ensure()
+    old_time = utcnow().replace(microsecond=0) - timedelta(days=40)
+    event_id = f"e-{old_time.strftime('%Y-%m-%d')}-0001"
+    batch_name = f"{old_time.strftime('%Y-%m-%d')}-foo"
+    event = CrashEvent(
+        id=event_id,
+        time=iso(old_time),
+        exe="/usr/bin/foo",
+        pkg="foo",
+        severity="S2",
+        triage_state=STATE_IGNORED,
+        triage_reason="auto-user",
+        logs=[
+            {
+                "source": "journal",
+                "path": f"batches/{batch_name}/logs/journal-{event_id}.txt",
+                "tags": ["journal", "time-window"],
+                "since": iso(old_time - timedelta(minutes=15)),
+                "until": iso(old_time + timedelta(minutes=2)),
+            }
+        ],
+    )
+    workspace.store.save(event)
+    watcher = Watcher(config, workspace, runner=fake_runner({}))
+    watcher.run(once=True)
+    assert not (tmp_path / "batches" / batch_name).exists()
+    # Archive month is the current month (now), while the batch name keeps its date.
+    archived_dirs = list((tmp_path / "archive").glob(f"*/{batch_name}"))
+    assert archived_dirs
+    assert (archived_dirs[0] / "events" / f"{event.id}.json").is_file()

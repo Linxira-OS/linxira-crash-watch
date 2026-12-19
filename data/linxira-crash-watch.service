@@ -9,12 +9,15 @@ ExecStart=/usr/bin/linxira-crash daemon --interval 60
 Restart=on-failure
 RestartSec=10
 # Unprivileged, no network, no arbitrary shell. Capture, notification, and
-# timeout triage all run at zero token cost; the agent is never launched here.
+# timeout triage all run at zero token cost; the service itself never runs the
+# agent. Notification actions ask the user manager for a transient unit outside
+# this service's restrictions. ProtectSystem=strict keeps system paths
+# read-only; the user's home is the workspace root, so %h stays writable for
+# first-run workspace/state directory creation.
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
-ProtectHome=read-only
-ReadWritePaths=%h/Linxira %h/.local/state/linxira-crash-watch
+ReadWritePaths=%h
 RestrictNamespaces=true
 RestrictAddressFamilies=AF_UNIX
 MemoryDenyWriteExecute=true

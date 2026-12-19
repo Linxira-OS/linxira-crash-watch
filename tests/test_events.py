@@ -38,8 +38,44 @@ def test_roundtrip():
     assert data["schema"] == SCHEMA
     assert data["pkgRepo"] == "extra"
     assert data["triage"] == {"state": STATE_PENDING, "reason": None, "at": None}
+    assert data["logs"] == []
     restored = CrashEvent.from_dict(data)
     assert restored == event
+
+
+def test_logs_roundtrip_without_boolean_field():
+    event = sample_event()
+    event.logs = [
+        {
+            "source": "journal",
+            "path": "batches/2026-10-10-foo/logs/journal-e-2026-10-10-0001.txt",
+            "tags": ["journal", "time-window", "severity:S2", "exe:foo"],
+            "since": "2026-10-10T12:16:02Z",
+            "until": "2026-10-10T12:33:02Z",
+        },
+        {
+            "source": "pacman",
+            "path": "batches/2026-10-10-foo/logs/pacman-e-2026-10-10-0001.txt",
+            "tags": ["pacman", "changes", "time-window", "severity:S2"],
+            "since": "2026-10-10T12:16:02Z",
+            "until": "2026-10-10T12:33:02Z",
+        },
+    ]
+    data = event.to_dict()
+    assert "has_logs" not in data
+    assert "hasLogs" not in data
+    assert data["logs"] == event.logs
+    restored = CrashEvent.from_dict(data)
+    assert restored == event
+    assert restored.logs[0]["tags"] == ["journal", "time-window", "severity:S2", "exe:foo"]
+
+
+def test_from_dict_without_logs_is_backward_compatible():
+    event = sample_event()
+    data = event.to_dict()
+    data.pop("logs")
+    restored = CrashEvent.from_dict(data)
+    assert restored.logs == []
 
 
 def test_slugify():

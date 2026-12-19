@@ -5,7 +5,8 @@ argument vector is fixed and the only variable parts are the title, body, and
 program name. If no notification daemon is available the call degrades to a
 no-op — capture and triage still work at zero token cost.
 
-Action keys mirror the CLI: ``investigate``, ``pin``, ``mute``.
+Action keys mirror the CLI: ``investigate``, ``pin``, ``batch``, ``copy``,
+``mute``. Labels are user-facing Chinese: 立即解决 / 积攒 / 统一处理 / 复制提示词 / 静音.
 """
 from __future__ import annotations
 
@@ -20,12 +21,14 @@ ICON = "dialog-warning"
 ACTION_INVESTIGATE = "investigate"
 ACTION_COPY = "copy"
 ACTION_PIN = "pin"
+ACTION_BATCH = "batch"
 ACTION_MUTE = "mute"
 
 DEFAULT_ACTIONS = (
-    (ACTION_INVESTIGATE, "立即排查"),
+    (ACTION_INVESTIGATE, "立即解决"),
+    (ACTION_PIN, "积攒"),
+    (ACTION_BATCH, "统一处理"),
     (ACTION_COPY, "复制提示词"),
-    (ACTION_PIN, "Pin"),
     (ACTION_MUTE, "静音"),
 )
 
@@ -108,5 +111,8 @@ def crash_summary(event) -> tuple[str, str]:
         body += f" · 包 {event.pkg}"
     if event.driver_hint:
         body += f" · 驱动 {event.driver_hint}"
-    body += "\n点击可交给 zeta 排查、复制提示词,或 Pin / 静音。"
+    body += (
+        "\n「立即解决」立即解决当前崩溃；「积攒」加入待办(0 token)，"
+        "积攒后可用「统一处理」在一个会话里处理；也可复制提示词或静音。"
+    )
     return title, body

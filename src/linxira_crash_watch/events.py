@@ -66,6 +66,11 @@ class CrashEvent:
     triage_reason: str | None = None
     triage_at: str | None = None
     dump_ref: str | None = None
+    # Text-only evidence references captured at event creation. Each entry is
+    # {"source": "journal"|"pacman", "path": "<workspace-relative>",
+    #  "tags": [...], "since": "...", "until": "..."}. There is deliberately no
+    # boolean "has_logs" field: paths and tags are the record.
+    logs: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
@@ -89,11 +94,14 @@ class CrashEvent:
                 "at": self.triage_at,
             },
             "dumpRef": self.dump_ref,
+            "logs": [dict(entry) for entry in self.logs],
         }
 
     @classmethod
     def from_dict(cls, data: dict) -> "CrashEvent":
         triage = data.get("triage", {}) or {}
+        raw_logs = data.get("logs", []) or []
+        logs = [dict(entry) for entry in raw_logs if isinstance(entry, dict)]
         return cls(
             id=data["id"],
             time=data["time"],
@@ -112,6 +120,7 @@ class CrashEvent:
             triage_reason=triage.get("reason"),
             triage_at=triage.get("at"),
             dump_ref=data.get("dumpRef"),
+            logs=logs,
         )
 
 

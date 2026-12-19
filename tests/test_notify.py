@@ -68,3 +68,30 @@ def test_copy_to_clipboard_uses_first_available_tool(monkeypatch):
 def test_copy_to_clipboard_without_backend(monkeypatch):
     monkeypatch.setattr(notify.shutil, "which", lambda _name: None)
     assert notify.copy_to_clipboard("hello") is False
+
+
+def test_default_action_labels_and_batch_action():
+    actions = dict(notify.DEFAULT_ACTIONS)
+    assert actions[notify.ACTION_INVESTIGATE] == "立即解决"
+    assert actions[notify.ACTION_PIN] == "积攒"
+    assert actions[notify.ACTION_BATCH] == "统一处理"
+    assert actions[notify.ACTION_COPY] == "复制提示词"
+    assert actions[notify.ACTION_MUTE] == "静音"
+    argv = notify.build_argv("title", "body")
+    assert "--action=batch=统一处理" in argv
+    assert "--action=investigate=立即解决" in argv
+    assert "--action=pin=积攒" in argv
+
+
+def test_crash_summary_explains_batch_flow():
+    class E:
+        exe = "/usr/bin/foo"
+        severity = "S2"
+        signal = "SIGSEGV"
+        pkg = "foo"
+        driver_hint = None
+
+    _, body = notify.crash_summary(E())
+    assert "立即解决当前崩溃" in body
+    assert "积攒" in body
+    assert "统一处理" in body

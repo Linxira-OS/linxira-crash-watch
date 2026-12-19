@@ -17,6 +17,9 @@ DEFAULT_TIMEOUT = "6h"
 DEFAULT_REPEAT_THRESHOLD = 3
 DEFAULT_UNATTENDED_TOOLS = "read,grep,glob,lsp"
 DEFAULT_UNATTENDED_SCHEDULE = "04:00"
+DEFAULT_LOG_BEFORE = "15m"
+DEFAULT_LOG_AFTER = "2m"
+DEFAULT_ARCHIVE_AFTER = "30d"
 CONFIG_RELATIVE = ".config/linxira/crash-watch.toml"
 
 _DURATION_RE = re.compile(r"^\s*(?P<num>\d+)\s*(?P<unit>[smhd])\s*$")
@@ -56,22 +59,59 @@ class LaneConfig:
 
 
 @dataclass(frozen=True)
+class LogsConfig:
+    before_seconds: int = 15 * 60
+    after_seconds: int = 2 * 60
+
+
+@dataclass(frozen=True)
+class ArchiveConfig:
+    enabled: bool = True
+    after_seconds: int = 30 * 86400
+
+
+@dataclass(frozen=True)
 class Config:
     workspace_path: Path
     timeout_seconds: int = 6 * 3600
     repeat_threshold: int = DEFAULT_REPEAT_THRESHOLD
     driver_related_escalation: bool = True
     unattended: LaneConfig = LaneConfig()
+    logs: LogsConfig = LogsConfig()
+    archive: ArchiveConfig = ArchiveConfig()
 
     @property
     def timeout(self) -> str:
         return self.timeout_seconds
+
+    @property
+    def log_before_seconds(self) -> int:
+        return self.logs.before_seconds
+
+    @property
+    def log_after_seconds(self) -> int:
+        return self.logs.after_seconds
+
+    @property
+    def archive_enabled(self) -> bool:
+        return self.archive.enabled
+
+    @property
+    def archive_after_seconds(self) -> int:
+        return self.archive.after_seconds
 
 
 def _as_bool(value: object, default: bool) -> bool:
     if isinstance(value, bool):
         return value
     return default
+
+
+def _duration_or_default(raw: object, default_text: str) -> int:
+    try:
+        return parse_duration(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return parse_duration(default_text)
 
 
 def load_config(path: Path | None = None) -> Config:
@@ -85,16 +125,20 @@ def load_config(path: Path | None = None) -> Config:
     triage = data.get("triage", {}) or {}
     escalate = data.get("escalate", {}) or {}
     lane = (data.get("lane", {}) or {}).get("unattended", {}) or {}
+    logs = data.get("logs", {}) or {}
+    archive = data.get("archive", {}) or {}
 
-    raw_timeout = triage.get("timeout", DEFAULT_TIMEOUT)
-    try:
-        timeout_seconds = parse_duration(raw_timeout)
-    except ValueError:
-        timeout_seconds = parse_duration(DEFAULT_TIMEOUT)
+    timeout_seconds = _duration_or_default(triage.get("timeout", DEFAULT_TIMEOUT), DEFAULT_TIMEOUT)
 
     repeat_threshold = triage.get("repeat_threshold", DEFAULT_REPEAT_THRESHOLD)
     if not isinstance(repeat_threshold, int) or repeat_threshold < 1:
         repeat_threshold = DEFAULT_REPEAT_THRESHOLD
+
+    log_before_seconds = _duration_or_default(logs.get("before", DEFAULT_LOG_BEFORE), DEFAULT_LOG_BEFORE)
+    log_after_seconds = _duration_or_default(logs.get("after", DEFAULT_LOG_AFTER), DEFAULT_LOG_AFTER)
+    archive_after_seconds = _duration_or_default(
+        archive.get("after", DEFAULT_ARCHIVE_AFTER), DEFAULT_ARCHIVE_AFTER
+    )
 
     return Config(
         workspace_path=Path(workspace.get("path", DEFAULT_WORKSPACE)).expanduser(),
@@ -105,5 +149,13 @@ def load_config(path: Path | None = None) -> Config:
             enabled=_as_bool(lane.get("enabled"), False),
             schedule=str(lane.get("schedule", DEFAULT_UNATTENDED_SCHEDULE)),
             tools=str(lane.get("tools", DEFAULT_UNATTENDED_TOOLS)),
+        ),
+        logs=LogsConfig(
+            before_seconds=log_before_seconds,
+            after_seconds=log_after_seconds,
+        ),
+        archive=ArchiveConfig(
+            enabled=_as_bool(archive.get("enabled"), True),
+            after_seconds=archive_after_seconds,
         ),
     )

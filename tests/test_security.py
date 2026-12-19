@@ -13,7 +13,7 @@ FORBIDDEN = [
 ]
 
 # Modules that build or launch commands.
-LAUNCH_SOURCES = ("cli.py", "lanes.py", "watcher.py", "notify.py")
+LAUNCH_SOURCES = ("cli.py", "lanes.py", "launch.py", "watcher.py", "notify.py")
 PRIVILEGE_TOKENS = ("sudo", "pkexec", "doas", "run0")
 
 

@@ -66,6 +66,57 @@ def test_bad_timeout_falls_back(tmp_path: Path):
     assert load_config(path).timeout_seconds == 6 * 3600
 
 
+def test_logs_and_archive_config(tmp_path: Path):
+    path = tmp_path / "crash-watch.toml"
+    path.write_text(
+        """
+[logs]
+before = "30m"
+after = "5m"
+
+[archive]
+enabled = false
+after = "7d"
+""",
+        encoding="utf-8",
+    )
+    cfg = load_config(path)
+    assert cfg.log_before_seconds == 30 * 60
+    assert cfg.log_after_seconds == 5 * 60
+    assert cfg.logs.before_seconds == 30 * 60
+    assert cfg.logs.after_seconds == 5 * 60
+    assert cfg.archive.enabled is False
+    assert cfg.archive_enabled is False
+    assert cfg.archive.after_seconds == 7 * 86400
+    assert cfg.archive_after_seconds == 7 * 86400
+
+
+def test_logs_and_archive_defaults_and_bad_values_fall_back(tmp_path: Path):
+    path = tmp_path / "crash-watch.toml"
+    path.write_text(
+        """
+[logs]
+before = "nonsense"
+after = "soon"
+
+[archive]
+after = "later"
+""",
+        encoding="utf-8",
+    )
+    cfg = load_config(path)
+    assert cfg.log_before_seconds == 15 * 60
+    assert cfg.log_after_seconds == 2 * 60
+    assert cfg.archive_enabled is True
+    assert cfg.archive_after_seconds == 30 * 86400
+
+    defaults = Config(workspace_path=Path("/tmp/ws"))
+    assert defaults.logs.before_seconds == 15 * 60
+    assert defaults.logs.after_seconds == 2 * 60
+    assert defaults.archive.enabled is True
+    assert defaults.archive.after_seconds == 30 * 86400
+
+
 def test_state_dir_follows_xdg(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     assert config_mod.state_dir() == tmp_path / "state" / "linxira-crash-watch"

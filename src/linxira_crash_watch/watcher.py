@@ -17,7 +17,7 @@ import subprocess
 import sys
 import time as _time
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import notify as notify_mod
@@ -32,12 +32,17 @@ from .events import (
     CrashEvent,
     iso,
     parse_time,
+    slugify,
     utcnow,
 )
+from .launch import build_launch_argv
 from .workspace import DEDUPE_WINDOW, Workspace
 
 COREDUMPCTL = "coredumpctl"
 PACMAN = "pacman"
+JOURNALCTL = "journalctl"
+PACMAN_LOG = Path("/var/log/pacman.log")
+JOURNAL_LINES = 2000
 DEFAULT_INTERVAL = 60
 DEFAULT_SINCE = "-1h"
 SEEN_LIMIT = 2000
@@ -55,6 +60,9 @@ _SIGNALS = {
 
 _REPO_RE = re.compile(r"^Repository\s*:\s*(?P<value>.+?)\s*$", re.MULTILINE)
 _GROUPS_RE = re.compile(r"^Groups\s*:\s*(?P<value>.+?)\s*$", re.MULTILINE)
+_PACMAN_TS_RE = re.compile(
+    r"^\[(?P<ts>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:?\d{2}))\]"
+)
 
 
 @dataclass
@@ -135,6 +143,51 @@ def normalize_repo(repo: str | None) -> str | None:
     return "linxira" if repo.strip().lower() == "linxira" else repo.strip().lower()
 
 
+def _parse_iso_timestamp(raw: str) -> datetime:
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    elif re.search(r"[+-]\d{4}$", text):
+        text = text[:-2] + ":" + text[-2:]
+    dt = datetime.fromisoformat(text)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def parse_pacman_timestamp(line: str) -> datetime | None:
+    """Parse a leading ``[YYYY-MM-DDTHH:MM:SS+ZZZZ]`` pacman log timestamp."""
+    match = _PACMAN_TS_RE.match(line or "")
+    if not match:
+        return None
+    try:
+        return _parse_iso_timestamp(match.group("ts"))
+    except (TypeError, ValueError):
+        return None
+
+
+def filter_pacman_lines(text: str, since: datetime, until: datetime) -> list[str]:
+    """Return pacman log lines whose timestamp is inside ``[since, until]``."""
+    since_utc = (
+        since.astimezone(timezone.utc)
+        if since.tzinfo is not None
+        else since.replace(tzinfo=timezone.utc)
+    )
+    until_utc = (
+        until.astimezone(timezone.utc)
+        if until.tzinfo is not None
+        else until.replace(tzinfo=timezone.utc)
+    )
+    matching: list[str] = []
+    for line in (text or "").splitlines():
+        when = parse_pacman_timestamp(line)
+        if when is None:
+            continue
+        if since_utc <= when <= until_utc:
+            matching.append(line)
+    return matching
+
+
 def _check_arg(value: str) -> str:
     """Guard against option-injection via a positional argument."""
     if value.startswith("-"):
@@ -179,6 +232,152 @@ class Watcher:
     def backtrace_of(self, pid: int) -> str:
         return self._run([COREDUMPCTL, "info", "--no-pager", str(pid)], timeout=30) or ""
 
+    # -- evidence capture --------------------------------------------------
+    def _rel_path(self, path: Path) -> str:
+        try:
+            return path.relative_to(self.workspace.path).as_posix()
+        except ValueError:
+            return path.as_posix()
+
+    def _write_backtrace(self, batch_dir: Path, event: CrashEvent, text: str) -> Path:
+        path = batch_dir / "backtrace.txt"
+        existing = path.read_text(encoding="utf-8") if path.is_file() else ""
+        marker = f"===== event {event.id} ====="
+        if marker in existing:
+            return path
+        section = [
+            marker,
+            f"exe: {event.exe}",
+            f"pid: {event.pid}",
+            f"signal: {event.signal}",
+            f"dumpRef: {event.dump_ref}",
+            "",
+        ]
+        stripped = (text or "").strip()
+        if stripped:
+            section.append(stripped)
+        else:
+            section.append("(coredumpctl info returned no output; backtrace unavailable/empty)")
+        section.append("")
+        chunk = "\n".join(section) + "\n"
+        if existing:
+            prefix = existing
+            if not prefix.endswith("\n"):
+                prefix += "\n"
+            if not prefix.endswith("\n\n"):
+                prefix += "\n"
+            content = prefix + chunk
+        else:
+            content = (
+                "# Crash backtrace (text-only)\n"
+                "Raw core dumps stay in systemd-coredump's store; each event records a dumpRef.\n\n"
+                + chunk
+            )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        return path
+
+    def _capture_evidence(self, event: CrashEvent, backtrace: str, now: datetime) -> None:
+        """Write text-only backtrace/journal/pacman excerpts and set ``event.logs``."""
+        now_utc = now.astimezone(timezone.utc) if now.tzinfo else now.replace(tzinfo=timezone.utc)
+        batch_dir = self.workspace.batch_dir_for(event)
+        batch_dir.mkdir(parents=True, exist_ok=True)
+        logs_dir = batch_dir / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+
+        self._write_backtrace(batch_dir, event, backtrace)
+
+        before = timedelta(seconds=max(0, int(self.config.log_before_seconds)))
+        after = timedelta(seconds=max(0, int(self.config.log_after_seconds)))
+        since_dt = now_utc - before
+        until_dt = now_utc + after
+        since_iso = iso(since_dt)
+        until_iso = iso(until_dt)
+        since_epoch = int(since_dt.timestamp())
+        until_epoch = int(until_dt.timestamp())
+        slug = slugify(Path(event.exe).name or event.exe or "crash")
+        window_desc = f"{since_iso} .. {until_iso}"
+
+        journal_tags = ["journal", "time-window", f"severity:{event.severity}", f"exe:{slug}"]
+        journal_path = logs_dir / f"journal-{event.id}.txt"
+        journal_argv = [
+            JOURNALCTL,
+            "--no-pager",
+            "-o",
+            "short-iso",
+            f"--since=@{since_epoch}",
+            f"--until=@{until_epoch}",
+            "-n",
+            str(JOURNAL_LINES),
+        ]
+        journal_text = self._run(journal_argv, timeout=30)
+        journal_lines = [
+            "# journal excerpt (text-only)",
+            f"event: {event.id}",
+            f"exe: {event.exe}",
+            "source: journal",
+            f"window: {window_desc}",
+            f"tags: {', '.join(journal_tags)}",
+            "",
+            "# --- journalctl output ---",
+        ]
+        if journal_text is None:
+            journal_lines.append(
+                "# (journalctl unavailable or failed in this window; e.g. missing systemd-journal group)"
+            )
+        elif not journal_text.strip():
+            journal_lines.append("# (journalctl returned no output in this window)")
+        else:
+            journal_lines.append(journal_text.rstrip("\n"))
+        journal_path.write_text("\n".join(journal_lines) + "\n", encoding="utf-8")
+        logs = [
+            {
+                "source": "journal",
+                "path": self._rel_path(journal_path),
+                "tags": journal_tags,
+                "since": since_iso,
+                "until": until_iso,
+            }
+        ]
+
+        pacman_tags = ["pacman", "changes", "time-window", f"severity:{event.severity}"]
+        pacman_path = logs_dir / f"pacman-{event.id}.txt"
+        pacman_lines = [
+            "# pacman log excerpt (text-only)",
+            f"event: {event.id}",
+            f"exe: {event.exe}",
+            "source: pacman",
+            f"window: {window_desc}",
+            f"tags: {', '.join(pacman_tags)}",
+            "",
+            "# --- matching lines ---",
+        ]
+        try:
+            raw_pacman = Path(PACMAN_LOG).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            raw_pacman = None
+        if raw_pacman is None:
+            pacman_lines.append(f"# (pacman log unavailable or unreadable: {PACMAN_LOG})")
+        else:
+            pacman_matches = filter_pacman_lines(raw_pacman, since_dt, until_dt)
+            if pacman_matches:
+                pacman_lines.extend(pacman_matches)
+            else:
+                pacman_lines.append("# (no pacman log entries in this window)")
+        pacman_path.write_text("\n".join(pacman_lines) + "\n", encoding="utf-8")
+        logs.append(
+            {
+                "source": "pacman",
+                "path": self._rel_path(pacman_path),
+                "tags": pacman_tags,
+                "since": since_iso,
+                "until": until_iso,
+            }
+        )
+
+        event.logs = logs
+        self.workspace.ensure_notes_template(batch_dir)
+
     # -- seen ledger -------------------------------------------------------
     def _seen_path(self) -> Path:
         return self.state_dir / "seen.json"
@@ -213,6 +412,15 @@ class Watcher:
 
     def build_event(self, record: CoredumpRecord, now=None) -> CrashEvent:
         now = now or utcnow()
+        # Center the log window on the actual coredump timestamp when the
+        # coredumpctl record carries a parseable time; fall back to detection
+        # time for malformed/minimal records.
+        crash_time = now
+        if record.time:
+            try:
+                crash_time = parse_time(record.time)
+            except (TypeError, ValueError):
+                crash_time = now
         exe = record.exe or "unknown"
         pkg = self.package_of(exe) if exe else None
         repo, groups = self.package_meta(pkg) if pkg else (None, ())
@@ -227,10 +435,10 @@ class Watcher:
             exe=exe, pkg=pkg, pkg_repo=repo, pkg_group=groups, driver_related=driver_related
         )
 
-        date_str = now.strftime("%Y-%m-%d")
-        return CrashEvent(
+        date_str = crash_time.strftime("%Y-%m-%d")
+        event = CrashEvent(
             id=self._next_id(date_str),
-            time=iso(now),
+            time=iso(crash_time),
             exe=exe,
             pid=record.pid,
             signal=record.signal,
@@ -247,6 +455,8 @@ class Watcher:
             triage_at=None,
             dump_ref=f"coredumpctl:{record.dump_ref or record.pid}",
         )
+        self._capture_evidence(event, backtrace, crash_time)
+        return event
 
     # -- main loop ---------------------------------------------------------
     def poll_once(self, now=None) -> list[CrashEvent]:
@@ -280,8 +490,10 @@ class Watcher:
         """Apply the action the user picked on the crash notification.
 
         All effects stay local and explicit: pin/mute update the workspace,
-        copy writes the ready-to-paste zetacode command to the clipboard, and
-        investigate launches the same CLI path the user would run by hand.
+        copy writes the ready-to-paste zetacode command to the clipboard,
+        investigate launches the same CLI path the user would run by hand, and
+        batch pins a still-pending event to the backlog then launches one
+        batch session for the accumulated backlog.
         """
         if not action:
             return
@@ -304,10 +516,26 @@ class Watcher:
                 )
         elif action == notify_mod.ACTION_INVESTIGATE:
             self._launch_investigate(event)
+        elif action == notify_mod.ACTION_BATCH:
+            found = self.workspace.store.find(event.id)
+            if found:
+                current = found[0]
+                if current.triage_state == STATE_PENDING:
+                    updated = self.workspace.store.update_triage(
+                        event.id, STATE_PINNED, triage.REASON_USER_PIN, iso(now)
+                    )
+                    self.workspace.pin_to_backlog(updated)
+            elif event.triage_state == STATE_PENDING:
+                event.triage_state = STATE_PINNED
+                event.triage_reason = triage.REASON_USER_PIN
+                event.triage_at = iso(now)
+                self.workspace.pin_to_backlog(event)
+            self._launch_batch()
         if action in (
             notify_mod.ACTION_PIN,
             notify_mod.ACTION_MUTE,
             notify_mod.ACTION_INVESTIGATE,
+            notify_mod.ACTION_BATCH,
         ):
             self.workspace.write_index()
 
@@ -317,8 +545,21 @@ class Watcher:
             argv = [executable, "investigate", event.id]
         else:
             argv = [sys.executable, "-m", "linxira_crash_watch.cli", "investigate", event.id]
+        launch_argv = build_launch_argv(argv)
         try:
-            subprocess.Popen(argv, start_new_session=True)
+            subprocess.Popen(launch_argv, start_new_session=True)
+        except (OSError, subprocess.SubprocessError):
+            return
+
+    def _launch_batch(self) -> None:
+        executable = shutil.which(CLI_NAME)
+        if executable:
+            argv = [executable, "batch"]
+        else:
+            argv = [sys.executable, "-m", "linxira_crash_watch.cli", "batch"]
+        launch_argv = build_launch_argv(argv)
+        try:
+            subprocess.Popen(launch_argv, start_new_session=True)
         except (OSError, subprocess.SubprocessError):
             return
 
@@ -365,6 +606,8 @@ class Watcher:
         while True:
             self.poll_once()
             self.sweep_timeouts()
+            if self.config.archive_enabled:
+                self.workspace.archive_closed(self.config.archive_after_seconds)
             if once:
                 return
             _time.sleep(interval)

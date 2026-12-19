@@ -85,7 +85,16 @@
     "reason": "auto-core|auto-driver|auto-linxira|auto-user|user-pin|mute|dedupe",
     "at": "2026-10-10T18:31:02Z"
   },
-  "dumpRef": "coredumpctl:abcd1234"  // 原始 dump 不入库,只存引用
+  "dumpRef": "coredumpctl:abcd1234", // 原始 dump 不入库,只存引用
+  "logs": [                          // 文本日志摘录引用;不是 has_logs 布尔值
+    {
+      "source": "journal|pacman",
+      "path": "batches/.../logs/journal-e-...txt",
+      "tags": ["journal", "time-window", "severity:S0", "exe:kwin_wayland"],
+      "since": "2026-10-10T12:16:02Z",
+      "until": "2026-10-10T12:33:02Z"
+    }
+  ]
 }
 ```
 
@@ -138,7 +147,7 @@
 | 通道 | 默认 | 命令 |
 |---|---|---|
 | **① 交互式** | 可用 | `zetacode --cwd <ws> --session-dir <ws>/.zeta/sessions "排查…证据 @batches/…"` |
-| **② 批次** | 可用 | `zetacode --cwd <ws> --goal "处理 backlog.json 中全部 Pin 项"` |
+| **② 批次（积攒后统一处理）** | 可用 | `linxira-crash batch` 生成 `batches/backlog-<时间>.md` 清单,再走交互 lane 单会话处理全部 backlog 项 |
 | **③ 无人值守** | **关** | `zetacode --cwd <ws> -p --tools=read,grep,glob,lsp "分析 pending 项,只出结论不改系统"` |
 
 - ③ 的安全设计:**只读工具集**(`--tools=read,grep,glob,lsp`,禁 `bash/write/edit`)+ `-p` 非交互;
@@ -158,18 +167,31 @@
 
 ```
 ~/Linxira/debug/                  # ← debug 工作区(git 仓,只存文本)
-├── .gitignore                    # 排除 *.core / *.zst / 大文件
-├── INDEX.md                      # 待处理 / 已排查 总览(生成物)
-├── backlog.json                  # Pin 待办(含 severity / reason)
+├── .gitignore                    # 排除 *.core / *.zst / 大文件 / .agents/skills/ / .zeta/sessions/
+├── INDEX.md                      # 待处理 / 已排查总览 + 归档指针(生成物)
+├── backlog.json                  # 积攒/Pin 待办(含 severity / reason)
 ├── mute.json                     # 按程序静音列表
-└── batches/<日期>-<slug>/        # 一批次 = 一目录(slug = 程序名)
-    ├── events/*.json             # 崩溃事件(含 triage)
-    ├── backtrace.txt             # 文本证据
-    ├── notes.md                  # agent 结论
-    └── patch/
+├── batches/<日期>-<slug>/        # 一批次 = 一目录(slug = 程序名)
+│   ├── events/*.json             # 崩溃事件(含 triage 与 logs[])
+│   ├── backtrace.txt             # coredumpctl 文本证据
+│   ├── logs/
+│   │   ├── journal-<id>.txt      # 时间窗口 journal 摘录 + 元数据/tags
+│   │   └── pacman-<id>.txt       # 同窗口 pacman.log 改动摘录 + tags
+│   ├── notes.md                  # agent 结论(YAML frontmatter: tags / status)
+│   └── patch/
+└── archive/
+    ├── INDEX.md                  # 归档索引(批次/事件/日志路径/tags/notes tags)
+    └── <YYYY-MM>/<日期>-<slug>/  # 已关闭且超保留期批次;日志/笔记/backtrace 保留并改写 logs[].path
 ```
 
-- **只把文本进 git**(事件 json / backtrace / notes / patch);单批次数十 KB。
+- **只把文本进 git**(事件 json / backtrace / logs / notes / patch);单批次数十 KB。
+- **日志截取是强制的**:每个事件按 `[logs]` 时间窗口默认采集崩溃前 15m / 后 2m 的
+  `journalctl` 与 `/var/log/pacman.log` 摘录;来源为空或无权限仍写出带头部的文件。
+  事件 `logs[]` 记录每份摘录的 `source/path/tags/since/until`,用于跨批次判断同一时段的
+  改动是否造成多个连续问题;不记录 `has_logs` 布尔值。
+- **周期归档**:守护进程按 `[archive]` 保留期检查批次;批次内事件全部为终态
+  (`ignored`/`investigated`)、不在 backlog 且足够旧时移入 `archive/<YYYY-MM>/`,并生成
+  `archive/INDEX.md`;agent 修复后运行 `linxira-crash resolve <id>` 结案。
 - **原始 core dump 不进 git**:留在 systemd-coredump 自己的 store,以 `dumpRef` 引用,
   需要时文本化(backtrace)才入库。
 - 磁盘控制:coredump 走 systemd 自带保留策略(`MaxUse`/`KeepFree`/`MaxAge`)+ 我们设上限;
@@ -191,6 +213,14 @@ repeat_threshold = 3
 [escalate]
 driver_related = true           # 驱动相关一律升级到 Pin
 
+[logs]
+before = "15m"                  # 日志窗口:崩溃前
+after  = "2m"                   # 日志窗口:崩溃后
+
+[archive]
+enabled = true                  # 守护进程周期归档
+after   = "30d"                 # 已关闭非 backlog 批次保留期
+
 [lane.unattended]
 enabled  = false                # 默认关,手动开
 schedule = "04:00"
@@ -210,11 +240,14 @@ tools    = "read,grep,glob,lsp" # 开启后也只读
 
 ## 14. 最小可用验收(MVP)
 
-1. 崩溃后 6h 内产生事件文件 + 一条带按钮的通知。
-2. 点「Pin」只进 backlog、不启动 agent(0 token)。
-3. 点「立即排查」在 debug 工作区打开 `zetacode` 会话,并能读到该批次证据。
-4. 6h 无人处理:S0/S1 自动 Pin,纯 S2 自动忽略;`restore` 能拉回。
-5. 全程事件/决策可审计,无自动上报、无上传。
+1. 崩溃后 6h 内产生事件文件 + 日志摘录(`logs[]` 带 tags)+ 一条带按钮的通知。
+2. 点「积攒」只进 backlog、不启动 agent(0 token);点「立即解决」在 debug 工作区打开
+   `zetacode` 会话处理当前崩溃;点「统一处理」用 `linxira-crash batch` 单会话处理全部积攒项。
+3. 点「立即解决」/`investigate` 能读到该批次事件、backtrace 与 logs 摘录。
+4. 6h 无人处理:S0/S1 自动积攒,纯 S2 自动忽略;`restore` 能拉回。
+5. agent 修复后写带 tags/status 的 `notes.md` 并 `linxira-crash resolve <id>`;周期归档把
+   已关闭旧批次移入 `archive/`,日志/笔记保留且 `archive/INDEX.md` 可检索。
+6. 全程事件/决策可审计,无自动上报、无上传。
 
 ## 附录:Omarchy 参考(已查证,2026-10-10)
 
