@@ -12,10 +12,10 @@
   <launchable type="desktop-id">org.linxira.CrashWatch.desktop</launchable>
   <developer id="org.linxira"><name>Linxira OS</name></developer>
   <content_rating type="oars-1.1" />
-  <url type="homepage">https://linxira-os.github.io/</url>
+  <url type="homepage">https://linxira.github.io/</url>
   <url type="vcs-browser">https://github.com/Linxira-OS/linxira-crash-watch</url>
   <url type="bugtracker">https://github.com/Linxira-OS/linxira-crash-watch/issues</url>
-  <url type="help">https://linxira-os.github.io/linxira-wiki/</url>
+  <url type="help">https://linxira.github.io/linxira-wiki/</url>
   <releases>
     <release version="0.1.0" date="2026-10-10" />
   </releases>

@@ -18,10 +18,10 @@ classifiers = [
 dependencies = []
 
 [project.urls]
-Homepage = "https://linxira-os.github.io/"
+Homepage = "https://linxira.github.io/"
 Repository = "https://github.com/Linxira-OS/linxira-crash-watch"
 Issues = "https://github.com/Linxira-OS/linxira-crash-watch/issues"
-Documentation = "https://linxira-os.github.io/linxira-wiki/"
+Documentation = "https://linxira.github.io/linxira-wiki/"
 
 [project.optional-dependencies]
 test = ["pytest>=8", "build>=1.2"]
